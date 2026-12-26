@@ -1,11 +1,12 @@
 // guirec license server
 // Har route ka kaam neeche comment mein hindi mein likha hai.
+// Database: ek simple JSON file (data/licenses.json) - koi native/compile wali library nahi,
+// isliye Render jaisi free services pe build fail nahi hota.
 
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const Database = require('better-sqlite3');
 
 const app = express();
 app.use(express.json());
@@ -14,20 +15,15 @@ app.use(express.json());
 const DATA_DIR = path.join(__dirname, 'data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
-const db = new Database(path.join(DATA_DIR, 'licenses.db'));
-db.pragma('journal_mode = WAL');
+const DB_FILE = path.join(DATA_DIR, 'licenses.json');
 
-db.exec(`
-CREATE TABLE IF NOT EXISTS keys (
-  key          TEXT PRIMARY KEY,
-  device_fp    TEXT,              -- jis device pe bandhi hai (abhi tak koi nahi toh NULL)
-  status       TEXT DEFAULT 'unused',   -- unused | used
-  blocked      INTEGER DEFAULT 0, -- 1 = block kar diya gaya
-  created_at   INTEGER,
-  activated_at INTEGER,
-  note         TEXT                -- buyer ka naam / order id, sirf tumhare record ke liye
-);
-`);
+function loadDb() {
+  try { return JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
+  catch (e) { return { keys: {} }; }
+}
+function saveDb(db) {
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
 
 // Admin wale kaam (key banana, block karna) sirf tumhare paas wale secret token se honge.
 // Yeh token tum khud set karoge server pe (environment variable ADMIN_TOKEN).
@@ -39,7 +35,6 @@ function requireAdmin(req, res, next) {
 }
 
 // Encrypted payload (asli mod ka content) yahan se serve hoga. Ek simple file: data/payload.enc
-// Isko tum khud upload karoge (ya main ek alag script se banane ka tareeka doonga).
 const PAYLOAD_PATH = path.join(DATA_DIR, 'payload.enc');
 
 // ---------------------------------------------------------------- helpers
@@ -58,13 +53,16 @@ app.post('/activate', (req, res) => {
   const { key, fingerprint } = req.body || {};
   if (!key || !fingerprint) return res.status(400).json({ ok: false, error: 'key and fingerprint required' });
 
-  const row = db.prepare('SELECT * FROM keys WHERE key = ?').get(key);
+  const db = loadDb();
+  const row = db.keys[key];
   if (!row) return res.status(404).json({ ok: false, error: 'invalid key' });
   if (row.blocked) return res.status(403).json({ ok: false, error: 'blocked' });
 
   if (row.status === 'unused') {
-    db.prepare('UPDATE keys SET status = ?, device_fp = ?, activated_at = ? WHERE key = ?')
-      .run('used', fingerprint, Date.now(), key);
+    row.status = 'used';
+    row.device_fp = fingerprint;
+    row.activated_at = Date.now();
+    saveDb(db);
   } else if (row.device_fp !== fingerprint) {
     // yehi wo jagah hai jo copy-paste resale rokti hai: key already kisi aur device ki hai
     return res.status(403).json({ ok: false, error: 'key already used on another device' });
@@ -81,7 +79,8 @@ app.post('/activate', (req, res) => {
 app.post('/check', (req, res) => {
   const { key, fingerprint } = req.body || {};
   if (!key || !fingerprint) return res.status(400).json({ ok: false, error: 'key and fingerprint required' });
-  const row = db.prepare('SELECT * FROM keys WHERE key = ?').get(key);
+  const db = loadDb();
+  const row = db.keys[key];
   if (!row) return res.status(404).json({ ok: false, error: 'invalid key' });
   if (row.blocked) return res.status(403).json({ ok: false, error: 'blocked' });
   if (row.device_fp !== fingerprint) return res.status(403).json({ ok: false, error: 'wrong device' });
@@ -93,27 +92,38 @@ app.post('/check', (req, res) => {
 // Naya buyer: ek nayi key banao. note mein buyer ka naam/order likh sakte ho (optional).
 app.post('/admin/generate', requireAdmin, (req, res) => {
   const { note } = req.body || {};
+  const db = loadDb();
   const key = randomKey();
-  db.prepare('INSERT INTO keys (key, created_at, note) VALUES (?, ?, ?)').run(key, Date.now(), note || null);
+  db.keys[key] = { status: 'unused', device_fp: null, blocked: false, created_at: Date.now(), activated_at: null, note: note || null };
+  saveDb(db);
   res.json({ ok: true, key });
 });
 
 // Kisi key ko block karna (resale/suspicious lagne par)
 app.post('/admin/block', requireAdmin, (req, res) => {
   const { key } = req.body || {};
-  const r = db.prepare('UPDATE keys SET blocked = 1 WHERE key = ?').run(key);
-  res.json({ ok: r.changes > 0 });
+  const db = loadDb();
+  if (!db.keys[key]) return res.json({ ok: false });
+  db.keys[key].blocked = true;
+  saveDb(db);
+  res.json({ ok: true });
 });
 
 app.post('/admin/unblock', requireAdmin, (req, res) => {
   const { key } = req.body || {};
-  const r = db.prepare('UPDATE keys SET blocked = 0 WHERE key = ?').run(key);
-  res.json({ ok: r.changes > 0 });
+  const db = loadDb();
+  if (!db.keys[key]) return res.json({ ok: false });
+  db.keys[key].blocked = false;
+  saveDb(db);
+  res.json({ ok: true });
 });
 
 // Saari keys dekhna (kaun active hai, kaun blocked, kis device pe)
 app.get('/admin/list', requireAdmin, (req, res) => {
-  const rows = db.prepare('SELECT key, status, blocked, device_fp, created_at, activated_at, note FROM keys ORDER BY created_at DESC').all();
+  const db = loadDb();
+  const rows = Object.entries(db.keys)
+    .map(([key, v]) => ({ key, ...v }))
+    .sort((a, b) => b.created_at - a.created_at);
   res.json({ ok: true, rows });
 });
 
